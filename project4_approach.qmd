@@ -1,0 +1,117 @@
+---
+title: "Project 4 – Document Classification: Approach"
+author: "Esra Dogan"
+date: 2026-11-30
+format: html
+editor:
+  markdown:
+    wrap: 72
+---
+
+## Goal
+
+The goal of this project is to build a classifier that predicts whether
+a new e-mail is **spam** or **ham** (legitimate e-mail). The model will
+learn from e-mails that are already labeled, and it will be tested on
+labeled e-mails it has not seen during training.
+
+## Data
+
+I will use the Apache SpamAssassin public corpus
+(<https://spamassassin.apache.org/old/publiccorpus/>):
+
+| Set  | Archive                     | Number of e-mails | Label |
+|------|-----------------------------|-------------------|-------|
+| Ham  | `20030228_easy_ham.tar.bz2` | 2,500             | ham   |
+| Spam | `20050311_spam_2.tar.bz2`   | 1,396             | spam  |
+
+Each e-mail is stored as a separate text file. Each folder also contains
+a `cmds` file, which is not an e-mail, and I will exclude it.
+
+The dataset is imbalanced: about 64% of the e-mails are ham and 36% are
+spam. A model that learns nothing and labels every e-mail as ham would
+already reach about 64% accuracy. I will use this **majority-class
+baseline** as the reference point, so a result like "97% accuracy" is
+judged against 64%, not against 0%. Because accuracy alone can hide
+problems on the smaller class, I will also report precision and recall
+(see step 7).
+
+## Planned Approach
+
+The key rule of this plan is that **every step that learns something
+from the data uses only the training set**. The test e-mails stay unseen
+until the final evaluation, so the results reflect how the model would
+perform on truly new e-mails (no data leakage).
+
+1.  **Load the data.** Read every e-mail file into a data frame with
+    three columns: file name, text and label. The label (spam or ham)
+    comes from the source folder.
+2.  **Clean the text.** Keep the `Subject` line and remove the rest of
+    the header. The subject often carries strong spam signals
+    (e.g. "FREE", "WINNER"), but the other header fields (routing servers,
+    dates, message IDs) mostly reflect how and when the two sets were
+    collected, so the model could learn to tell the folders apart
+    instead of learning what spam looks like. Then remove HTML tags,
+    convert the text to lowercase, and remove punctuation, numbers,
+    extra white space and stop words. These operations work on each
+    e-mail on its own and learn nothing from other e-mails, so it is
+    safe to do them before the split.
+3.  **Remove duplicates.** Spam sets often contain identical or nearly
+    identical e-mails. If one copy lands in the training set and another
+    in the test set, the results would look better than they really are.
+    I will remove exact duplicates after cleaning, before the split.
+4.  **Split the data.** Randomly split the data into 80% training and
+    20% test sets, stratified by label (so both sets keep the 64/36
+    ratio) and with a fixed seed so the results can be reproduced.
+5.  **Create features from the training set only.** Build the vocabulary
+    of the document-term matrix (bag of words) from the training
+    e-mails, and decide which rare terms to remove based on the training
+    set only. If I use TF-IDF weighting, the IDF weights are also
+    calculated from the training set. The test e-mails are then
+    converted into a matrix with the same vocabulary and weights. Words
+    that appear only in the test set are ignored.
+6.  **Train the models.** Train a Naive Bayes classifier on the training
+    set, which is the classic method for spam filtering. If time allows,
+    I will compare it with a second model such as logistic regression.
+7.  **Evaluate the models.** Predict the labels of the withheld test set
+    and compare the results to the 64% baseline. I will treat **spam as
+    the positive class** and report the confusion matrix, accuracy,
+    precision and recall:
+    - **Precision (spam):** of the e-mails the model flagged as spam,
+      how many really are spam. A ham e-mail flagged as spam is a *false
+      positive*, and it lowers precision. Since this is the most costly
+      error (a real message ends up in the spam folder), precision is
+      the main metric I will focus on.
+    - **Recall (spam):** of all the real spam e-mails, how many the
+      model caught. A missed spam e-mail is a *false negative*: it is
+      annoying, but less harmful.
+8.  **Optional extension.** Test the trained model on e-mails from my
+    own mailbox. A spam folder contains only spam, so on its own it can
+    only measure recall (how much spam is caught), not the costly false
+    positives. To measure false positives as well, I would also include
+    some e-mails from my inbox. I would export these e-mails as raw text
+    (`.eml`) files so they have the same format as the SpamAssassin
+    files and can go through the same cleaning steps.
+
+## Tools
+
+R with `tidyverse` for data handling, `tm` or `tidytext` for text
+cleaning and the document-term matrix, `e1071` or `naivebayes` for the
+classifier, and `caret` for the train/test split and the evaluation
+metrics.
+
+## Anticipated Challenges
+
+- E-mails contain headers, HTML and encoding problems, so cleaning will
+  take effort.
+- The document-term matrix will be very large and sparse, so I will need
+  to remove rare terms.
+- Keeping the training and test sets fully separate during feature
+  creation requires care, because many text tools build the vocabulary
+  from all documents by default.
+- Near-duplicate spam e-mails (same message with small changes) will not
+  be caught by exact duplicate removal and may still inflate the results
+  slightly.
+- The `easy_ham` set is relatively easy to separate from spam, so
+  accuracy may be very high. A harder test would use the `hard_ham` set
+  or my own e-mails.
