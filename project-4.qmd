@@ -1,0 +1,370 @@
+---
+title: "Project 4 – Document Classification: Spam vs. Ham"
+author: "Esra Dogan"
+date: 2026-12-06
+format:
+  html:
+    toc: true
+    code-fold: false
+    df-print: kable
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+The goal of this project is to build a classifier that predicts whether
+an e-mail is **spam** or **ham** (legitimate e-mail). The model learns
+from e-mails that are already labeled and is then tested on labeled
+e-mails it has never seen.
+
+I use two sets from the Apache SpamAssassin public corpus
+(<https://spamassassin.apache.org/old/publiccorpus/>):
+`20030228_easy_ham` and `20050311_spam_2`. Each e-mail is stored as a
+separate text file, and each folder also contains a `cmds` file that is
+not an e-mail.
+
+The key rule of the analysis is that **every step that learns something
+from the data uses only the training set**, so the test e-mails stay
+unseen until the final evaluation (no data leakage).
+
+## 1. Load the Data
+
+To make the analysis reproducible on any computer, the code downloads
+the two archives directly from the SpamAssassin website and extracts
+them into a `data` folder next to this file. If the folders already
+exist, the download is skipped.
+
+```{r}
+library(tidyverse)
+library(tidytext)
+library(caret)
+library(naivebayes)
+
+data_dir <- "data"
+urls <- c(
+  easy_ham = "https://spamassassin.apache.org/old/publiccorpus/20030228_easy_ham.tar.bz2",
+  spam_2   = "https://spamassassin.apache.org/old/publiccorpus/20050311_spam_2.tar.bz2"
+)
+
+dir.create(data_dir, showWarnings = FALSE)
+for (name in names(urls)) {
+  if (!dir.exists(file.path(data_dir, name))) {
+    tmp <- tempfile(fileext = ".tar.bz2")
+    download.file(urls[[name]], tmp, mode = "wb")
+    untar(tmp, exdir = data_dir)
+  }
+}
+```
+
+I read every e-mail file into a data frame with three columns: file
+name, full text and label. The label comes from the source folder.
+
+I read the files with `latin1` encoding. R expects text in UTF-8 by
+default, but many of these 2002–2005 e-mails were written in older
+encodings and contain byte sequences that are not valid UTF-8 (for
+example, accented characters or symbols in spam). Read as UTF-8, these
+characters would become invalid strings, and the text functions in the
+cleaning step could fail or give errors. In `latin1`, every possible
+byte maps to a character, so every file can be read without errors.
+Characters that are decoded "wrongly" do not matter here, because the
+cleaning step keeps only the letters a–z.
+
+```{r}
+read_emails <- function(folder, label) {
+  files <- list.files(folder, full.names = TRUE)
+  files <- files[basename(files) != "cmds"]          # cmds is not an e-mail
+  tibble(
+    file  = basename(files),
+    text  = map_chr(files, ~ read_file(.x, locale = locale(encoding = "latin1"))),
+    label = label
+  )
+}
+
+ham  <- read_emails(file.path(data_dir, "easy_ham"), "ham")
+spam <- read_emails(file.path(data_dir, "spam_2"),  "spam")
+
+# "ham" is the first factor level. Some packages treat the first level as
+# the positive class by default, so in step 7 I set positive = "spam"
+# explicitly to make sure precision and recall are calculated for spam.
+emails <- bind_rows(ham, spam) |>
+  mutate(label = factor(label, levels = c("ham", "spam")))
+
+count(emails, label)
+```
+
+The raw data contains `r sum(emails$label == "ham")` ham and
+`r sum(emails$label == "spam")` spam e-mails.
+
+## 2. Clean the Text
+
+I keep the `Subject` line and remove the rest of the header. The subject
+can carry spam signals, but the other header fields (routing servers,
+dates, message IDs) mostly reflect how and when the two sets were
+collected, so the model could learn to tell the folders apart instead of
+learning what spam looks like. The header ends at the first empty line
+of each e-mail.
+
+After that, I remove HTML tags, convert the text to lowercase and keep
+only letters, which removes punctuation and numbers. These operations
+work on each e-mail on its own and learn nothing from other e-mails, so
+it is safe to do them before the train/test split. Stop words are
+removed later, in step 5, when the text is split into words.
+
+```{r}
+emails_clean <- emails |>
+  mutate(
+    subject = str_extract(text, regex("^Subject:(.*)$", multiline = TRUE), group = 1),
+    body    = str_remove(text, regex("^.*?\\n\\s*\\n", dotall = TRUE)),  # drop header
+    clean   = paste(coalesce(subject, ""), body),
+    clean   = str_remove_all(clean, "<[^>]+>"),        # HTML tags
+    clean   = str_to_lower(clean),
+    clean   = str_replace_all(clean, "[^a-z\\s]", " "), # keep letters only
+    clean   = str_squish(clean)
+  )
+
+str_trunc(emails_clean$clean[1], 300)
+```
+
+## 3. Remove Duplicates
+
+Spam sets often contain identical e-mails. If one copy lands in the
+training set and another in the test set, the results look better than
+they really are. I remove e-mails that are empty after cleaning and keep
+only the first copy of identical texts.
+
+```{r}
+emails_dedup <- emails_clean |>
+  filter(clean != "") |>
+  distinct(clean, .keep_all = TRUE) |>
+  mutate(id = row_number())
+
+dedup_summary <- count(emails_clean, label, name = "before") |>
+  left_join(count(emails_dedup, label, name = "after"), by = "label") |>
+  mutate(removed = before - after)
+
+dedup_summary
+```
+
+```{r}
+#| echo: false
+n_removed   <- sum(dedup_summary$removed)
+rem_ham     <- dedup_summary$removed[dedup_summary$label == "ham"]
+rem_spam    <- dedup_summary$removed[dedup_summary$label == "spam"]
+ham_share   <- round(100 * mean(emails_dedup$label == "ham"), 1)
+```
+
+This step removed `r n_removed` e-mails: `r rem_ham` ham and
+`r rem_spam` spam. The final dataset has `r nrow(emails_dedup)`
+e-mails, of which `r ham_share`% are ham and `r 100 - ham_share`% are
+spam. Because the classes are imbalanced, a model that learns nothing
+and labels every e-mail as ham would already be right about
+`r ham_share`% of the time. I use this majority-class baseline as the
+reference point in the evaluation, and I also report precision and
+recall, which accuracy alone can hide.
+
+## 4. Split the Data
+
+I randomly split the data into 80% training and 20% test sets. The split
+is stratified by label, so both sets keep the same ham/spam ratio, and I
+use a fixed seed so the results can be reproduced.
+
+```{r}
+set.seed(607)
+train_idx <- createDataPartition(emails_dedup$label, p = 0.8, list = FALSE)
+
+train <- emails_dedup[train_idx, ]
+test  <- emails_dedup[-train_idx, ]
+
+tibble(
+  set   = c("train", "test"),
+  n     = c(nrow(train), nrow(test)),
+  ham   = c(mean(train$label == "ham"), mean(test$label == "ham")),
+  spam  = c(mean(train$label == "spam"), mean(test$label == "spam"))
+)
+```
+
+## 5. Build the Vocabulary from the Training Set and Create Features
+
+I convert the text into a document-term matrix, where each row is an
+e-mail, each column is a word, and each cell is how many times that word
+appears in that e-mail.
+
+To prevent data leakage, the **vocabulary is built from the training
+e-mails only**. I split the training e-mails into words, remove stop
+words and words shorter than three letters, and keep words that appear
+in at least 10 training e-mails, which also removes rare terms. The test
+e-mails are then converted into a matrix with the same vocabulary. Words
+that appear only in the test set are ignored. I store the matrices in a
+sparse format because most of their cells are zero.
+
+```{r}
+train_words <- train |>
+  select(id, clean) |>
+  unnest_tokens(word, clean) |>
+  anti_join(stop_words, by = "word") |>
+  filter(str_length(word) > 2)
+
+vocab <- train_words |>
+  distinct(id, word) |>
+  count(word) |>
+  filter(n >= 10) |>
+  pull(word)
+
+build_dtm <- function(df, vocab) {
+  counts <- df |>
+    select(id, clean) |>
+    unnest_tokens(word, clean) |>
+    filter(word %in% vocab) |>
+    count(id, word)
+  Matrix::sparseMatrix(
+    i = match(counts$id, df$id),
+    j = match(counts$word, vocab),
+    x = counts$n,
+    dims = c(nrow(df), length(vocab)),
+    dimnames = list(df$id, vocab)
+  )
+}
+
+train_dtm <- build_dtm(train, vocab)
+test_dtm  <- build_dtm(test,  vocab)
+
+dim(train_dtm); dim(test_dtm)
+```
+
+The vocabulary has `r length(vocab)` words. Both matrices have the same
+columns, so the model sees the test e-mails through the same
+vocabulary it learned from the training set.
+
+## 6. Train the Model
+
+I train a multinomial Naive Bayes classifier, which is the classic
+method for spam filtering. For each word, it learns how often the word
+appears in spam and in ham e-mails. For a new e-mail, it combines these
+probabilities over all its words and picks the more likely class. Laplace
+smoothing (`laplace = 1`) prevents a word that never appeared in one
+class from getting a probability of zero.
+
+```{r}
+nb_model <- multinomial_naive_bayes(x = train_dtm, y = train$label, laplace = 1)
+```
+
+To understand what the model learned, I compare each word's probability
+in spam and in ham. A positive log ratio means the word is more typical
+of spam, and a negative one means it is more typical of ham.
+
+```{r}
+p <- nb_model$params
+word_signal <- tibble(
+  word  = rownames(p),
+  ratio = log(p[, "spam"] / p[, "ham"])
+)
+
+word_signal |> arrange(desc(ratio)) |> head(10)   # strongest spam words
+word_signal |> arrange(ratio) |> head(10)         # strongest ham words
+```
+
+These lists are revealing (the interpretation below refers to the
+words in the tables above, which are the same every time the code runs
+because the seed is fixed):
+
+-   **Ham words** such as *exmh, razor, redhat, freshrpms, apt, rpm,
+    kernel* and *alsa* are Linux and open-source terms. The `easy_ham`
+    set comes largely from technical mailing lists, so the model learned
+    "ham" partly as "a message from a Linux mailing list".
+-   **Spam words** such as *cfont, ffont, darial, ctd* and *cbr* are not
+    real words. They are leftovers of HTML that was sent in
+    quoted-printable encoding, where `<` is written as `=3C` and `=` as
+    `=3D` (for example, `=3Cfont face=3DArial`). My HTML cleaning did not
+    recognize these encoded tags. For example, `=3DArial` becomes
+    `=3darial` after lowercasing. Then the step that keeps only letters
+    replaces `=` and `3` with spaces, and what remains is the "word"
+    *darial*. In the same way, `=3Cfont` becomes *cfont* and `=3Cbr`
+    (an encoded `<br>` tag) becomes *cbr*. The model therefore partly recognizes
+    spam by its **format** (encoded HTML) rather than its content. Only a
+    few top words, such as *mortgage* and *toner*, are real spam topics.
+    The token *deathtospamdeathtospam...* is an artifact added to the
+    spam e-mails by the collection process.
+
+## 7. Evaluate the Model
+
+I predict the labels of the withheld test set and compare them with the
+real labels. I treat **spam as the positive class**, so a ham e-mail
+flagged as spam is a false positive.
+
+```{r}
+pred <- predict(nb_model, newdata = test_dtm, type = "class")
+
+cm <- confusionMatrix(pred, test$label, positive = "spam", mode = "prec_recall")
+cm
+```
+
+```{r}
+#| echo: false
+acc      <- cm$overall["Accuracy"]
+nir      <- cm$overall["AccuracyNull"]
+acc_p    <- cm$overall["AccuracyPValue"]
+prec     <- cm$byClass["Precision"]
+rec      <- cm$byClass["Recall"]
+fp       <- cm$table["spam", "ham"]
+fn       <- cm$table["ham", "spam"]
+n_ham_t  <- sum(test$label == "ham")
+n_spam_t <- sum(test$label == "spam")
+```
+
+-   **Accuracy** is `r round(100 * acc, 1)`%, compared with the
+    majority-class baseline (*No Information Rate*) of
+    `r round(100 * nir, 1)`%. The one-sided test `P-Value [Acc > NIR]`
+    in the output checks whether the accuracy is significantly higher
+    than this baseline. Its p-value is
+    `r format.pval(acc_p, digits = 3, eps = 0.001)`.
+-   **Precision (spam)** is `r round(100 * prec, 1)`%. The model flagged
+    `r fp` of the `r n_ham_t` ham e-mails in the test set as spam
+    (false positives). This is the most costly error, because a real
+    message would end up in the spam folder.
+-   **Recall (spam)** is `r round(100 * rec, 1)`%. The model missed
+    `r fn` of the `r n_spam_t` spam e-mails in the test set (false
+    negatives). These errors are annoying, but less harmful.
+
+## Conclusion
+
+A simple bag-of-words Naive Bayes classifier reached
+`r round(100 * acc, 1)`% accuracy on the withheld test set, compared
+with a `r round(100 * nir, 1)`% majority-class baseline, and flagged
+`r fp` of `r n_ham_t` legitimate test e-mails as spam. Building
+the vocabulary from the training set only, removing duplicates before
+the split, and stratifying the split make sure that the test results are
+not inflated by data leakage or repeated messages.
+
+However, the word lists in step 6 show that these results are likely
+**too optimistic for a real mailbox**. The two sets come from very
+different sources: the ham e-mails are mostly technical Linux mailing
+list messages, and many spam e-mails are HTML-encoded. Much of the
+model's success comes from these differences in source and format, not
+from understanding what makes a message spam. An ordinary personal or
+work e-mail would contain none of the Linux terms the model associates
+with ham.
+
+## Limitations and Next Steps
+
+-   **Source bias:** The ham and spam sets were collected from different
+    sources and years, which makes them easier to separate than a real
+    inbox. Testing on the `hard_ham` set or on my own e-mails would give
+    a more realistic estimate.
+-   **Encoded HTML:** Decoding quoted-printable text before removing HTML
+    tags would remove the HTML leftovers and force the model to rely more
+    on real content.
+-   **A single train/test split:** All results come from one random
+    80/20 split. With a different seed, the test set would contain
+    different e-mails and the metrics would change somewhat. k-fold
+    cross-validation (for example, with `caret::trainControl(method =
+    "cv")`) would show how stable the results are. To avoid leakage, the
+    vocabulary would have to be rebuilt inside each fold from that
+    fold's training part only.
+-   **Near-duplicates:** I removed only exact duplicates. Spam messages
+    with small changes may still appear in both the training and test
+    sets.
+-   **Other models:** I did not compare Naive Bayes with a second model
+    (such as logistic regression) or try TF-IDF weighting. Both would be
+    natural next steps.
